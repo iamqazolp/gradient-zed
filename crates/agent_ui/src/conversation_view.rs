@@ -828,6 +828,8 @@ pub struct ConversationView {
     /// causes mermaid diagrams to re-render).
     last_theme_id: Option<String>,
     draft_prompt_persist_task: Option<Task<()>>,
+    auto_reconnect_attempts: u8,
+    auto_reconnect_task: Option<Task<()>>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
@@ -1124,7 +1126,7 @@ impl ConversationView {
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
 
-        Self {
+        let view = Self {
             agent: agent.clone(),
             connection_store: connection_store.clone(),
             connection_key: connection_key.clone(),
@@ -1156,11 +1158,17 @@ impl ConversationView {
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
+            auto_reconnect_attempts: 0,
+            auto_reconnect_task: None,
             code_span_resolver,
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
+        };
+        if let Some(sid) = view.root_session_id.clone() {
+            view.register_agynotice_reloader(sid.0.to_string(), window, cx);
         }
+        view
     }
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
@@ -1191,6 +1199,8 @@ impl ConversationView {
         cx.emit(StateChange);
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         if matches!(&self.server_state, ServerState::Connected(_)) {
+            self.auto_reconnect_attempts = 0;
+            self.auto_reconnect_task = None;
             cx.emit(RootThreadUpdated);
         }
         cx.notify();
@@ -1246,10 +1256,64 @@ impl ConversationView {
     /// Drops the cached connection for this agent (so the next request spawns a
     /// fresh server process) and rebuilds the thread state from scratch.
     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_reconnect_attempts = 0;
+        self.auto_reconnect_task = None;
+        self.retry_connection_internal(window, cx);
+    }
+
+    fn retry_connection_internal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connection_store.update(cx, |store, cx| {
             store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
         });
         self.reset(window, cx);
+    }
+
+    fn schedule_auto_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const BACKOFF_SECS: [u64; 3] = [2, 6, 15];
+        let attempt = self.auto_reconnect_attempts as usize;
+        if attempt >= BACKOFF_SECS.len() {
+            return;
+        }
+        self.auto_reconnect_attempts += 1;
+        let delay = Duration::from_secs(BACKOFF_SECS[attempt]);
+        log::info!(
+            "ConversationView: scheduling auto-reconnect attempt {} in {}s",
+            attempt + 1,
+            delay.as_secs()
+        );
+        self.auto_reconnect_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update_in(cx, |cv, window, cx| {
+                cv.auto_reconnect_task = None;
+                if matches!(cv.server_state, ServerState::LoadError { .. }) {
+                    cv.retry_connection_internal(window, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn register_agynotice_reloader(
+        &self,
+        session_id: String,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let weak_cv = cx.weak_entity();
+        let win_handle = window.window_handle();
+        acp_thread::agynotice_bridge::register_reload_handler(
+            session_id,
+            std::sync::Arc::new(move |cx: &mut gpui::AsyncApp| {
+                let weak_cv = weak_cv.clone();
+                win_handle
+                    .update(cx, |_, window, cx| {
+                        let _ = weak_cv.update(cx, |cv, cx| {
+                            cv.retry_connection(window, cx);
+                        });
+                    })
+                    .is_ok()
+            }),
+        );
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1515,6 +1579,11 @@ impl ConversationView {
                         }
 
                         this.root_session_id = Some(root_session_id.clone());
+                        this.register_agynotice_reloader(
+                            root_session_id.0.to_string(),
+                            window,
+                            cx,
+                        );
                         let request_elicitation_subscription =
                             Self::request_elicitation_subscription(&connection, cx);
                         this.set_server_state(
@@ -1827,8 +1896,13 @@ impl ConversationView {
                 self.focus_handle.focus(window, cx)
             }
         }
+        let should_continue_backoff = self.auto_reconnect_attempts > 0
+            && matches!(&err, LoadError::Exited { .. } | LoadError::Other(_));
         self.emit_load_error_telemetry(&err);
         self.set_server_state(ServerState::LoadError { error: err }, cx);
+        if should_continue_backoff {
+            self.schedule_auto_reconnect(window, cx);
+        }
     }
 
     fn handle_agent_servers_updated(
@@ -2236,15 +2310,20 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::ConnectionLost => {
+                acp_thread::agynotice_bridge::mark_thread_disconnected(session_id.0.as_ref());
                 self.handle_load_error(
                     LoadError::Other(
-                        "Agent connection lost. Reconnect to restore the conversation.".into(),
+                        "Agent connection lost. Reconnecting automatically…".into(),
                     ),
                     window,
                     cx,
                 );
+                self.schedule_auto_reconnect(window, cx);
             }
             AcpThreadEvent::LoadError(error) => {
+                acp_thread::agynotice_bridge::mark_thread_disconnected(session_id.0.as_ref());
+                let should_auto_retry =
+                    matches!(error, LoadError::Exited { .. } | LoadError::Other(_));
                 thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
                 if let Some(view) = self.root_thread_view() {
                     if view
@@ -2262,6 +2341,9 @@ impl ConversationView {
                     },
                     cx,
                 );
+                if should_auto_retry {
+                    self.schedule_auto_reconnect(window, cx);
+                }
             }
             AcpThreadEvent::TitleUpdated => {
                 let title = self

@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use futures::channel::oneshot;
@@ -11,13 +11,19 @@ use serde_json::json;
 
 use crate::AcpThread;
 
+pub type ReloadHandler = Arc<dyn Fn(&mut AsyncApp) -> bool + Send + Sync>;
+
 enum BridgeOp {
     ListSessions {
-        reply: oneshot::Sender<Vec<String>>,
+        reply: oneshot::Sender<(Vec<String>, Vec<String>)>,
     },
     SendPrompt {
         session_id: String,
         text: String,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    Reload {
+        session_id: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Interrupt {
@@ -27,11 +33,16 @@ enum BridgeOp {
 }
 
 static THREADS: OnceLock<Mutex<HashMap<String, WeakEntity<AcpThread>>>> = OnceLock::new();
+static RELOADERS: OnceLock<Mutex<HashMap<String, ReloadHandler>>> = OnceLock::new();
 static BRIDGE_TX: OnceLock<async_channel::Sender<BridgeOp>> = OnceLock::new();
 static BRIDGE_STARTED: Once = Once::new();
 
 fn threads_map() -> &'static Mutex<HashMap<String, WeakEntity<AcpThread>>> {
     THREADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reloaders_map() -> &'static Mutex<HashMap<String, ReloadHandler>> {
+    RELOADERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn register_thread(
@@ -56,6 +67,33 @@ pub(crate) fn register_thread(
     }
     #[cfg(test)]
     let _ = cx;
+}
+
+pub fn register_reload_handler(session_id: String, handler: ReloadHandler) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = reloaders_map().lock() {
+        map.insert(session_id, handler);
+    }
+}
+
+pub fn unregister_reload_handler(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = reloaders_map().lock() {
+        map.remove(session_id);
+    }
+}
+
+pub fn mark_thread_disconnected(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = threads_map().lock() {
+        map.remove(session_id);
+    }
 }
 
 #[cfg(not(test))]
@@ -84,6 +122,78 @@ fn write_bridge_info(port: u16) {
 }
 
 #[cfg(not(test))]
+fn trigger_reload(session_id: &str, cx: &mut AsyncApp) -> bool {
+    let handler = reloaders_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(session_id).cloned());
+    let Some(handler) = handler else {
+        return false;
+    };
+    let ok = handler(cx);
+    if !ok {
+        unregister_reload_handler(session_id);
+    }
+    ok
+}
+
+#[cfg(not(test))]
+fn spawn_reload_and_deliver(
+    session_id: String,
+    text: String,
+    old_entity_id: Option<gpui::EntityId>,
+    app: AsyncApp,
+) {
+    app.spawn(async move |cx| {
+        let reloaded = trigger_reload(&session_id, cx);
+        if !reloaded {
+            return;
+        }
+        log::info!(
+            "AgyNotice Zed bridge: auto-reloading disconnected session {} before delivering prompt",
+            session_id
+        );
+        // Wait up to 12s for the fresh AcpThread to finish reconnecting & registering.
+        for _ in 0..48 {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let next_weak = threads_map()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&session_id).cloned());
+            if let Some(weak) = next_weak {
+                if old_entity_id.is_some_and(|old_id| weak.entity_id() == old_id) {
+                    continue;
+                }
+                if weak.upgrade().is_none() {
+                    continue;
+                }
+                let sent = weak.update(cx, |thread, cx| {
+                    let submission = thread.send(vec![text.clone().into()], cx);
+                    cx.spawn(async move |_, _| {
+                        let _ = submission.await;
+                    })
+                    .detach();
+                });
+                if sent.is_ok() {
+                    log::info!(
+                        "AgyNotice Zed bridge: delivered prompt after auto-reload for {}",
+                        session_id
+                    );
+                    return;
+                }
+            }
+        }
+        log::warn!(
+            "AgyNotice Zed bridge: timed out waiting for reloaded session {}",
+            session_id
+        );
+    })
+    .detach();
+}
+
+#[cfg(not(test))]
 fn start_bridge(async_app: AsyncApp) {
     let (tx, rx) = async_channel::unbounded::<BridgeOp>();
     let _ = BRIDGE_TX.set(tx);
@@ -95,13 +205,28 @@ fn start_bridge(async_app: AsyncApp) {
             while let Ok(op) = rx.recv().await {
                 match op {
                     BridgeOp::ListSessions { reply } => {
-                        let ids = if let Ok(mut map) = threads_map().lock() {
+                        let connected: Vec<String> = if let Ok(mut map) = threads_map().lock() {
                             map.retain(|_, w| w.upgrade().is_some());
                             map.keys().cloned().collect()
                         } else {
                             Vec::new()
                         };
-                        let _ = reply.send(ids);
+                        let mut all_set: HashSet<String> = connected.iter().cloned().collect();
+                        if let Ok(rmap) = reloaders_map().lock() {
+                            for k in rmap.keys() {
+                                all_set.insert(k.clone());
+                            }
+                        }
+                        let all: Vec<String> = all_set.into_iter().collect();
+                        let _ = reply.send((all, connected));
+                    }
+                    BridgeOp::Reload { session_id, reply } => {
+                        mark_thread_disconnected(&session_id);
+                        if trigger_reload(&session_id, cx) {
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = reply.send(Err("session_not_reloadable".to_string()));
+                        }
                     }
                     BridgeOp::SendPrompt {
                         session_id,
@@ -111,28 +236,61 @@ fn start_bridge(async_app: AsyncApp) {
                         let weak = threads_map()
                             .lock()
                             .ok()
-                            .and_then(|map| map.get(&session_id).cloned());
-                        let Some(weak) = weak else {
-                            let _ = reply.send(Err("session_not_open".to_string()));
-                            continue;
-                        };
-                        let res = weak.update(cx, |thread, cx| {
-                            let submission = thread.send(vec![text.into()], cx);
-                            cx.spawn(async move |_, _| {
-                                let _ = submission.await;
-                            })
-                            .detach();
-                        });
-                        match res {
-                            Ok(()) => {
-                                let _ = reply.send(Ok(()));
-                            }
-                            Err(_) => {
-                                if let Ok(mut map) = threads_map().lock() {
-                                    map.remove(&session_id);
+                            .and_then(|map| map.get(&session_id).cloned())
+                            .filter(|w| w.upgrade().is_some());
+
+                        if let Some(weak) = weak {
+                            let old_id = weak.entity_id();
+                            let sid_retry = session_id.clone();
+                            let text_retry = text.clone();
+                            let app_retry = app_for_loop.clone();
+                            let res = weak.update(cx, |thread, cx| {
+                                let submission = thread.send(vec![text.clone().into()], cx);
+                                cx.spawn(async move |_, _| {
+                                    if let Err(err) = submission.await {
+                                        log::warn!(
+                                            "AgyNotice Zed bridge: submission failed for {} ({}); triggering auto-reload",
+                                            sid_retry,
+                                            err
+                                        );
+                                        mark_thread_disconnected(&sid_retry);
+                                        spawn_reload_and_deliver(
+                                            sid_retry,
+                                            text_retry,
+                                            Some(old_id),
+                                            app_retry,
+                                        );
+                                    }
+                                })
+                                .detach();
+                            });
+                            match res {
+                                Ok(()) => {
+                                    let _ = reply.send(Ok(false));
+                                    continue;
                                 }
-                                let _ = reply.send(Err("session_closed".to_string()));
+                                Err(_) => {
+                                    mark_thread_disconnected(&session_id);
+                                }
                             }
+                        }
+
+                        // Thread is disconnected/dropped (e.g. LoadError after sleep/expiry) —
+                        // automatically reload its ConversationView and deliver once connected!
+                        let has_reloader = reloaders_map()
+                            .lock()
+                            .ok()
+                            .is_some_and(|map| map.contains_key(&session_id));
+                        if has_reloader {
+                            spawn_reload_and_deliver(
+                                session_id,
+                                text,
+                                None,
+                                app_for_loop.clone(),
+                            );
+                            let _ = reply.send(Ok(true));
+                        } else {
+                            let _ = reply.send(Err("session_not_open".to_string()));
                         }
                     }
                     BridgeOp::Interrupt { session_id, reply } => {
@@ -152,9 +310,7 @@ fn start_bridge(async_app: AsyncApp) {
                                 let _ = reply.send(Ok(()));
                             }
                             Err(_) => {
-                                if let Ok(mut map) = threads_map().lock() {
-                                    map.remove(&session_id);
-                                }
+                                mark_thread_disconnected(&session_id);
                                 let _ = reply.send(Err("session_closed".to_string()));
                             }
                         }
@@ -175,7 +331,10 @@ fn start_bridge(async_app: AsyncApp) {
                 return;
             };
             write_bridge_info(addr.port());
-            log::info!("AgyNotice Zed bridge listening on http://127.0.0.1:{}", addr.port());
+            log::info!(
+                "AgyNotice Zed bridge listening on http://127.0.0.1:{}",
+                addr.port()
+            );
 
             for stream in listener.incoming().flatten() {
                 let _ = std::thread::Builder::new()
@@ -238,13 +397,55 @@ fn handle_connection(mut stream: TcpStream) {
         ("GET", "/sessions") => {
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx.send_blocking(BridgeOp::ListSessions { reply: reply_tx }).is_ok() {
-                if let Ok(sessions) = futures::executor::block_on(reply_rx) {
+                if let Ok((sessions, connected)) = futures::executor::block_on(reply_rx) {
                     send_json(
                         &mut stream,
                         200,
-                        json!({"ok": true, "pid": std::process::id(), "sessions": sessions}),
+                        json!({
+                            "ok": true,
+                            "pid": std::process::id(),
+                            "sessions": sessions,
+                            "connected": connected
+                        }),
                     );
                     return;
+                }
+            }
+            send_json(&mut stream, 500, json!({"ok": false, "error": "dispatch_failed"}));
+        }
+        ("POST", "/reload") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                send_json(&mut stream, 400, json!({"ok": false, "error": "invalid_json"}));
+                return;
+            };
+            let cid = val
+                .get("conversationId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if cid.is_empty() {
+                send_json(&mut stream, 400, json!({"ok": false, "error": "missing_conversation_id"}));
+                return;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send_blocking(BridgeOp::Reload {
+                    session_id: cid,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                match futures::executor::block_on(reply_rx) {
+                    Ok(Ok(())) => {
+                        send_json(&mut stream, 200, json!({"ok": true, "reloading": true}));
+                        return;
+                    }
+                    Ok(Err(err)) => {
+                        send_json(&mut stream, 200, json!({"ok": false, "error": err}));
+                        return;
+                    }
+                    Err(_) => {}
                 }
             }
             send_json(&mut stream, 500, json!({"ok": false, "error": "dispatch_failed"}));
@@ -280,8 +481,8 @@ fn handle_connection(mut stream: TcpStream) {
                 .is_ok()
             {
                 match futures::executor::block_on(reply_rx) {
-                    Ok(Ok(())) => {
-                        send_json(&mut stream, 200, json!({"ok": true}));
+                    Ok(Ok(reloaded)) => {
+                        send_json(&mut stream, 200, json!({"ok": true, "reloaded": reloaded}));
                         return;
                     }
                     Ok(Err(err)) => {

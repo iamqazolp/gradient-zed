@@ -1,4 +1,4 @@
-mod agynotice_bridge;
+pub mod agynotice_bridge;
 pub mod auth_methods;
 pub mod commands;
 pub mod compaction;
@@ -4683,6 +4683,7 @@ impl AcpThread {
 
     /// Ends receipt and cancellation observations without declaring remote execution stopped.
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
+        agynotice_bridge::mark_thread_disconnected(self.session_id().0.as_ref());
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
         let changed = self.submissions.disconnect();
