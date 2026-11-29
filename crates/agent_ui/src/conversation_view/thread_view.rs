@@ -767,6 +767,7 @@ pub struct ThreadView {
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    pub expanded_tool_call_commands: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
@@ -1307,6 +1308,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            expanded_tool_call_commands: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
@@ -9388,18 +9390,148 @@ impl ThreadView {
         &self,
         group: SharedString,
         is_preview: bool,
+        tool_call_id: acp_v2::ToolCallId,
+        entry_ix: usize,
         command: Entity<Markdown>,
+        force_expanded: bool,
+        sync_tool_output_expansion: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         // The label's markdown source is a fenced code block (```\n...\n```);
-        // strip the fences so the copy button yields just the command text.
+        // strip the fences so the copy button and 1-line preview yield just the command text.
         let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
+        let command_text = {
+            let trimmed = command_source.trim();
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                let body = rest
+                    .find('\n')
+                    .map(|idx| &rest[idx + 1..])
+                    .unwrap_or(rest);
+                body.strip_suffix("```")
+                    .unwrap_or(body)
+                    .trim_end_matches('\n')
+                    .to_string()
+            } else {
+                command_source.to_string()
+            }
+        };
+
+        let first_line = command_text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Run Command")
             .to_string();
+        let total_lines = command_text.lines().count();
+        let extra_lines = total_lines.saturating_sub(1);
+        let is_expanded =
+            force_expanded || self.expanded_tool_call_commands.contains(&tool_call_id);
+
+        let copy_button_id = SharedString::from(format!("{group}-copy-command"));
+        let copy_button = CopyButton::new(copy_button_id, command_text)
+            .tooltip_label("Copy Command")
+            .visible_on_hover(group.clone());
+
+        let make_toggle_handler = || {
+            let tool_call_id = tool_call_id.clone();
+            cx.listener(move |this: &mut Self, _, window, cx: &mut Context<Self>| {
+                let expanding = if this.expanded_tool_call_commands.contains(&tool_call_id) {
+                    this.expanded_tool_call_commands.remove(&tool_call_id);
+                    false
+                } else {
+                    this.expanded_tool_call_commands.insert(tool_call_id.clone());
+                    true
+                };
+                if sync_tool_output_expansion {
+                    this.entry_view_state.update(cx, |state, _cx| {
+                        if expanding {
+                            state.expand_tool_call(tool_call_id.clone());
+                        } else {
+                            state.collapse_tool_call(&tool_call_id);
+                        }
+                    });
+                    this.materialize_tool_call_views(entry_ix, window, cx);
+                    this.refresh_thread_search(window, cx);
+                }
+                cx.notify();
+            })
+        };
+
+        if !is_expanded {
+            return h_flex()
+                .group(group.clone())
+                .w_full()
+                .h_6()
+                .px_1p5()
+                .gap_1()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("{group}-toggle-command")))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .rounded_xs()
+                        .hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.5)))
+                        .when(is_preview, |this| {
+                            this.child(
+                                Icon::new(IconName::ToolTerminal)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .child(
+                            div().flex_1().min_w_0().overflow_hidden().child(
+                                Label::new(first_line)
+                                    .buffer_font(cx)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Default)
+                                    .single_line()
+                                    .truncate(),
+                            ),
+                        )
+                        .when(extra_lines > 0, |this| {
+                            let suffix = if extra_lines == 1 {
+                                "+1 line".to_string()
+                            } else {
+                                format!("+{extra_lines} lines")
+                            };
+                            this.child(
+                                div().flex_none().child(
+                                    Label::new(suffix)
+                                        .buffer_font(cx)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                            )
+                        })
+                        .on_click(make_toggle_handler()),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_0p5()
+                        .items_center()
+                        .child(copy_button)
+                        .child(
+                            Disclosure::new(
+                                SharedString::from(format!("{group}-expand-command")),
+                                false,
+                            )
+                            .opened_icon(IconName::ChevronUp)
+                            .closed_icon(IconName::ChevronDown)
+                            .when(extra_lines == 0 && !sync_tool_output_expansion, |d| {
+                                d.visible_on_hover(group.clone())
+                            })
+                            .on_click(make_toggle_handler()),
+                        ),
+                );
+        }
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9413,18 +9545,6 @@ impl ThreadView {
         // line (wrapped or not) is padded consistently.
         style.code_block_overflow_x_scroll = false;
 
-        let run_command_label = if is_preview {
-            Some(
-                h_flex().h_6().child(
-                    Label::new("Run Command")
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-            )
-        } else {
-            None
-        };
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
@@ -9435,18 +9555,81 @@ impl ThreadView {
                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                 border: false,
             });
-        let copy_button_id = SharedString::from(format!("{group}-copy-command"));
-        let copy_button = CopyButton::new(copy_button_id, command_text)
-            .tooltip_label("Copy Command")
-            .visible_on_hover(group.clone());
 
-        v_flex()
-            .group(group)
-            .relative()
-            .p_1p5()
-            .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
-            .child(div().absolute().top_1().right_1().child(copy_button))
+        let collapse_disclosure = (!force_expanded).then(|| {
+            Disclosure::new(SharedString::from(format!("{group}-collapse-command")), true)
+                .opened_icon(IconName::ChevronUp)
+                .closed_icon(IconName::ChevronDown)
+                .on_click(make_toggle_handler())
+        });
+
+        if is_preview {
+            v_flex()
+                .group(group.clone())
+                .p_1p5()
+                .pt_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h_6()
+                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("{group}-toggle-command")))
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .gap_1p5()
+                                .items_center()
+                                .when(!force_expanded, |this| {
+                                    this.cursor_pointer()
+                                        .rounded_xs()
+                                        .hover(|s| {
+                                            s.bg(cx.theme().colors().element_hover.opacity(0.5))
+                                        })
+                                        .on_click(make_toggle_handler())
+                                })
+                                .child(
+                                    Icon::new(IconName::ToolTerminal)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new("Run Command")
+                                        .buffer_font(cx)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_0p5()
+                                .items_center()
+                                .child(copy_button)
+                                .children(collapse_disclosure),
+                        ),
+                )
+                .child(markdown_element)
+        } else {
+            v_flex()
+                .group(group)
+                .relative()
+                .p_1p5()
+                .child(markdown_element)
+                .child(
+                    h_flex()
+                        .absolute()
+                        .top_1()
+                        .right_1()
+                        .gap_0p5()
+                        .items_center()
+                        .child(copy_button)
+                        .children(collapse_disclosure),
+                )
+        }
     }
 
     fn render_terminal_tool_call(
@@ -9515,7 +9698,11 @@ impl ThreadView {
         let command_element = self.render_collapsible_command(
             header_group.clone(),
             false,
+            tool_call.id.clone(),
+            entry_ix,
             tool_call.label.clone(),
+            needs_confirmation,
+            false,
             window,
             cx,
         );
@@ -10141,7 +10328,11 @@ impl ThreadView {
                         self.render_collapsible_command(
                             card_header_id.clone(),
                             true,
+                            tool_call.id.clone(),
+                            entry_ix,
                             tool_call.label.clone(),
+                            needs_confirmation,
+                            is_collapsible,
                             window,
                             cx,
                         )
