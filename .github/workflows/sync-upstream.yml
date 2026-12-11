@@ -1,15 +1,16 @@
 name: Sync Upstream Zed Releases
 
+# Scheduled daily sync is handled locally by the macOS LaunchAgent
+# (com.iamqazolp.gradient-zed.sync-upstream -> script/auto-sync-upstream.sh),
+# which resolves semantic Rust conflicts automatically via headless `agy`,
+# runs local cargo checks/tests, and pushes to `gradient-zed`.
+# Keep this workflow for manual on-demand checks from the GitHub Actions UI.
 on:
-  schedule:
-    # Check daily at 06:00 UTC for new upstream Zed stable releases
-    - cron: '0 6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
-  issues: write
 
 jobs:
   sync_upstream:
@@ -45,8 +46,6 @@ jobs:
           echo "latest_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
           echo "Latest upstream Zed stable release: ${LATEST_TAG}"
 
-          # Fetch only the target stable release tag (avoids moving `nightly` tag clobber
-          # errors and skips fetching thousands of unrelated upstream dev branches).
           git fetch --no-tags --force upstream "refs/tags/${LATEST_TAG}:refs/tags/${LATEST_TAG}"
 
           if git merge-base --is-ancestor "${LATEST_TAG}" HEAD; then
@@ -78,24 +77,11 @@ jobs:
                   --body "Automated upstream sync from \`zed-industries/zed\` \`${LATEST_TAG}\`. Merge this PR to automatically build and publish the updated \`gradient-${LATEST_TAG}\` GitHub Release."
               fi
             else
-              echo "Push failed (likely upstream changes in .github/workflows requiring local merge)."
-              TITLE="Upstream sync for Zed ${LATEST_TAG} requires manual push"
-              if ! gh issue list --repo "${GH_REPO}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number' 2>/dev/null | grep -q .; then
-                gh issue create \
-                  --repo "${GH_REPO}" \
-                  --title "${TITLE}" \
-                  --body "Automatic merge of \`zed-industries/zed\` \`${LATEST_TAG}\` into \`gradient-zed\` succeeded cleanly, but pushing \`${SYNC_BRANCH}\` was rejected (e.g. upstream modified \`.github/workflows/*\`, which requires a user push). Run \`git fetch upstream tag ${LATEST_TAG} && git merge ${LATEST_TAG} && git push origin gradient-zed\` locally." || true
-              fi
+              echo "::warning::Clean merge succeeded, but push was rejected (likely upstream workflow changes). Run ./script/auto-sync-upstream.sh locally."
             fi
           else
-            echo "Merge conflicts detected while syncing ${LATEST_TAG}."
+            CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
             git merge --abort || true
-            TITLE="Upstream sync conflict for Zed ${LATEST_TAG}"
-            if ! gh issue list --repo "${GH_REPO}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number' 2>/dev/null | grep -q .; then
-              gh issue create \
-                --repo "${GH_REPO}" \
-                --title "${TITLE}" \
-                --body "Automatic merge of \`zed-industries/zed\` \`${LATEST_TAG}\` into \`gradient-zed\` hit a merge conflict. Please rebase/merge locally and push." || true
-            fi
-            exit 1
+            echo "::warning::Merge conflicts detected for ${LATEST_TAG}; the local auto-sync daemon (./script/auto-sync-upstream.sh) will resolve these automatically:"
+            echo "${CONFLICTS}"
           fi
