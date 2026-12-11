@@ -24,8 +24,10 @@ export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="${GRADIENT_ZED_REPO:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 STATE_DIR="${HOME}/.local/state/gradient-zed-sync"
+REPO_DIR="${GRADIENT_ZED_REPO:-${STATE_DIR}/repo.git}"
+ORIGIN_URL="${GRADIENT_ZED_ORIGIN_URL:-https://github.com/iamqazolp/gradient-zed.git}"
+UPSTREAM_URL="${GRADIENT_ZED_UPSTREAM_URL:-https://github.com/zed-industries/zed.git}"
 LOG_FILE="${HOME}/Library/Logs/gradient-zed-sync.log"
 LOCK_DIR="${STATE_DIR}/sync.lock"
 WORKTREE_DIR="${STATE_DIR}/worktree"
@@ -245,14 +247,17 @@ EOF
 
 acquire_lock
 
-if [[ ! -d "${REPO_DIR}/.git" ]]; then
-  log "ERROR: Repository not found at ${REPO_DIR}"
-  exit 1
+if [[ ! -f "${REPO_DIR}/HEAD" && ! -d "${REPO_DIR}/.git" ]]; then
+  log "Initializing isolated bare repository at ${REPO_DIR}..."
+  git clone --bare --single-branch --branch gradient-zed "${ORIGIN_URL}" "${REPO_DIR}"
 fi
 
-# Ensure upstream remote exists.
+# Ensure remotes point to canonical URLs.
+if ! git -C "${REPO_DIR}" remote get-url origin >/dev/null 2>&1; then
+  git -C "${REPO_DIR}" remote add origin "${ORIGIN_URL}"
+fi
 if ! git -C "${REPO_DIR}" remote get-url upstream >/dev/null 2>&1; then
-  git -C "${REPO_DIR}" remote add upstream https://github.com/zed-industries/zed.git
+  git -C "${REPO_DIR}" remote add upstream "${UPSTREAM_URL}"
 fi
 
 LATEST_TAG="$(git -C "${REPO_DIR}" ls-remote --tags --refs upstream 'refs/tags/v*' \
@@ -387,12 +392,14 @@ fi
 
 clear_attempts
 
-# Fast-forward local main checkout only if it is on gradient-zed and completely clean.
-CURRENT_BRANCH="$(git -C "${REPO_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-if [[ "${CURRENT_BRANCH}" == "gradient-zed" ]] && [[ -z "$(git -C "${REPO_DIR}" status --porcelain)" ]]; then
-  git -C "${REPO_DIR}" fetch --no-tags origin +refs/heads/gradient-zed:refs/remotes/origin/gradient-zed >/dev/null 2>&1 || true
-  git -C "${REPO_DIR}" merge --ff-only refs/remotes/origin/gradient-zed >/dev/null 2>&1 || true
-  log "Fast-forwarded local ${REPO_DIR} checkout to origin/gradient-zed."
+# Fast-forward non-bare checkout only if it is on gradient-zed and completely clean.
+if [[ -d "${REPO_DIR}/.git" ]]; then
+  CURRENT_BRANCH="$(git -C "${REPO_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [[ "${CURRENT_BRANCH}" == "gradient-zed" ]] && [[ -z "$(git -C "${REPO_DIR}" status --porcelain)" ]]; then
+    git -C "${REPO_DIR}" fetch --no-tags origin +refs/heads/gradient-zed:refs/remotes/origin/gradient-zed >/dev/null 2>&1 || true
+    git -C "${REPO_DIR}" merge --ff-only refs/remotes/origin/gradient-zed >/dev/null 2>&1 || true
+    log "Fast-forwarded local ${REPO_DIR} checkout to origin/gradient-zed."
+  fi
 fi
 
 log "SUCCESS: Synced Gradient Zed to upstream ${LATEST_TAG}. GitHub Actions release build will run automatically."
