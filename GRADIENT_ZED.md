@@ -27,7 +27,23 @@
 
 ## Install & Update on macOS (Apple Silicon)
 
-### Option 1: From Browser Download (DMG)
+### Option 1: Homebrew (Recommended)
+
+```bash
+brew tap iamqazolp/tap
+brew trust iamqazolp/tap   # required on Homebrew 7+
+brew install --cask gradient-zed
+```
+
+Upgrade to future releases anytime with:
+
+```bash
+brew upgrade --cask gradient-zed
+```
+
+Installs **Gradient Zed.app** into `/Applications` (side-by-side with vanilla Zed), exposes the `gradient-zed` CLI binary, and clears Gatekeeper quarantine automatically.
+
+### Option 2: From Browser Download (DMG)
 
 1. Download [`GradientZed-aarch64.dmg`](https://github.com/iamqazolp/gradient-zed/releases/latest/download/GradientZed-aarch64.dmg) and drag **Gradient Zed.app** into `/Applications`.
 2. Because this community build is ad-hoc signed, clear the browser quarantine attribute before first launch (or click **Open Anyway** in **System Settings → Privacy & Security**):
@@ -35,7 +51,7 @@
    xattr -cr "/Applications/Gradient Zed.app"
    ```
 
-### Option 2: One-Command Install / Update via Terminal
+### Option 3: One-Command Install / Update via Terminal
 
 Downloads the latest release without browser quarantine, replaces `/Applications/Gradient Zed.app`, and clears extended attributes automatically:
 

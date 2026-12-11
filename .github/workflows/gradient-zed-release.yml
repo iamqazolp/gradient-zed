@@ -184,7 +184,10 @@ jobs:
 
             ### Install / Upgrade via Homebrew (macOS Apple Silicon)
             ```bash
-            brew install --cask iamqazolp/tap/gradient-zed
+            brew tap iamqazolp/tap
+            brew trust iamqazolp/tap   # required on Homebrew 7+
+            brew install --cask gradient-zed
+
             # Upgrade to future releases:
             brew upgrade --cask gradient-zed
             ```
