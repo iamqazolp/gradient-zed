@@ -222,15 +222,25 @@ impl ReleaseChannel {
         }
     }
 
-    /// Returns the application ID that's used by Wayland as application ID
-    /// and WM_CLASS on X11.
-    /// This also has to match the bundle identifier for Zed on macOS.
+    /// Returns the platform-specific application ID for this release channel.
     pub fn app_id(&self) -> &'static str {
-        match self {
-            ReleaseChannel::Dev => "dev.iamqazolp.GradientZed-Dev",
-            ReleaseChannel::Nightly => "dev.iamqazolp.GradientZed-Nightly",
-            ReleaseChannel::Preview => "dev.iamqazolp.GradientZed-Preview",
-            ReleaseChannel::Stable => "dev.iamqazolp.GradientZed",
+        if cfg!(target_os = "windows") {
+            // Must match the AppUserModelID on the Windows installer's shortcuts.
+            match self {
+                ReleaseChannel::Dev => "GradientZed.Dev",
+                ReleaseChannel::Nightly => "GradientZed.Nightly",
+                ReleaseChannel::Preview => "GradientZed.Preview",
+                ReleaseChannel::Stable => "GradientZed",
+            }
+        } else {
+            // Used as the Wayland application ID and X11 WM_CLASS.
+            // Must also match the macOS bundle identifier.
+            match self {
+                ReleaseChannel::Dev => "dev.iamqazolp.GradientZed-Dev",
+                ReleaseChannel::Nightly => "dev.iamqazolp.GradientZed-Nightly",
+                ReleaseChannel::Preview => "dev.iamqazolp.GradientZed-Preview",
+                ReleaseChannel::Stable => "dev.iamqazolp.GradientZed",
+            }
         }
     }
 
